@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>Find It | Live Navigator</title>
+    
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <style>
+        :root {
+            --neon: #00f2ff;
+            --glass: rgba(10, 10, 15, 0.85);
+        }
+
+        body, html { margin: 0; padding: 0; height: 100%; font-family: 'Inter', sans-serif; background: #000; overflow: hidden; }
+        
+        /* 1. ANIMATED SPLASH SCREEN */
+        #splash {
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            background: #000; z-index: 9999; display: flex; flex-direction: column;
+            justify-content: center; align-items: center; transition: opacity 1s ease;
+        }
+
+        .logo-container {
+            font-size: 50px; font-weight: 800; color: #fff; letter-spacing: 5px;
+            text-transform: uppercase; position: relative;
+        }
+
+        .logo-container span { color: var(--neon); }
+
+        .logo-glow {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            color: var(--neon); filter: blur(15px); animation: flicker 2s infinite;
+        }
+
+        @keyframes flicker {
+            0%, 100% { opacity: 1; } 50% { opacity: 0.3; }
+        }
+
+        /* 2. MAP & UI */
+        #map { height: 100vh; width: 100vw; z-index: 1; }
+
+        .top-nav {
+            position: absolute; top: 15px; width: 90%; left: 5%; z-index: 1000;
+            background: var(--glass); backdrop-filter: blur(10px);
+            border-radius: 15px; padding: 12px; display: flex; align-items: center;
+            border: 1px solid rgba(255,255,255,0.1); box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+        }
+
+        .top-nav input {
+            background: transparent; border: none; color: white; width: 100%;
+            outline: none; font-size: 16px; margin-left: 10px;
+        }
+
+        /* Search Suggestions */
+        #suggestions {
+            position: absolute; top: 70px; left: 5%; width: 90%; 
+            background: var(--glass); backdrop-filter: blur(15px);
+            border-radius: 12px; z-index: 1001; max-height: 200px; overflow-y: auto;
+        }
+
+        .suggestion-item {
+            padding: 12px; color: white; border-bottom: 1px solid rgba(255,255,255,0.05);
+            cursor: pointer; font-size: 14px;
+        }
+
+        .suggestion-item:hover { background: rgba(0, 242, 255, 0.2); }
+
+        .stats-panel {
+            position: absolute; top: 85px; left: 15px; z-index: 1000;
+            background: var(--glass); padding: 10px; border-radius: 10px;
+            color: var(--neon); font-family: monospace; font-size: 12px;
+            border-left: 3px solid var(--neon);
+        }
+
+        .bottom-controls {
+            position: absolute; bottom: 30px; width: 100%; z-index: 1000;
+            display: flex; justify-content: center; gap: 15px;
+        }
+
+        .btn {
+            background: var(--glass); color: white; border: 1px solid var(--neon);
+            padding: 15px 25px; border-radius: 50px; cursor: pointer;
+            backdrop-filter: blur(10px); font-weight: bold; transition: 0.3s;
+        }
+
+        .btn.active { background: var(--neon); color: #000; }
+
+        .user-dot {
+            width: 15px; height: 15px; background: var(--neon);
+            border: 3px solid white; border-radius: 50%;
+            box-shadow: 0 0 20px var(--neon);
+        }
+    </style>
+</head>
+<body>
+
+    <div id="splash">
+        <div class="logo-container">
+            Find<span>IT</span>
+            <div class="logo-glow">FindIT</div>
+        </div>
+        <p style="color: rgba(255,255,255,0.5); margin-top: 20px; letter-spacing: 2px;">LOADING WORLD DATA...</p>
+    </div>
+
+    <div id="map"></div>
+
+    <div class="top-nav">
+        <span>🔍</span>
+        <input type="text" id="search" placeholder="Search buildings or places..." oninput="getSuggestions(this.value)">
+        <div id="suggestions"></div>
+    </div>
+
+    <div class="stats-panel" id="stats">
+        SPEED: 0 km/h<br>
+        ALT: -- m
+    </div>
+
+    <div class="bottom-controls">
+        <button id="followBtn" class="btn active" onclick="toggleTracking()">🛰️ LIVE FOLLOW</button>
+        <button class="btn" onclick="clearPath()">🧹 CLEAR ROUTE</button>
+    </div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        // 1. SPLASH SCREEN TIMER
+        setTimeout(() => {
+            const splash = document.getElementById('splash');
+            splash.style.opacity = '0';
+            setTimeout(() => splash.remove(), 1000);
+        }, 4500);
+
+        // 2. INITIALIZE MAP
+        const map = L.map('map', { zoomControl: false }).setView([0, 0], 2);
+        
+        // Detailed Satellite Base
+        L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+            maxZoom: 19
+        }).addTo(map);
+
+        // Detailed Labels & Building Names (Voyager)
+        L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager_only_labels/{z}/{x}/{y}{r}.png', {
+            maxZoom: 19
+        }).addTo(map);
+
+        let userMarker = null;
+        let pathLine = L.polyline([], {color: '#00f2ff', weight: 5, opacity: 0.8}).addTo(map);
+        let isFollowing = true;
+
+        // 3. LIVE GPS & STATS
+        function updateLocation(position) {
+            const { latitude, longitude, speed, altitude } = position.coords;
+            const latlng = [latitude, longitude];
+
+            // Convert speed from m/s to km/h
+            const kmh = speed ? (speed * 3.6).toFixed(1) : "0.0";
+            const altM = altitude ? altitude.toFixed(1) : "--";
+
+            document.getElementById('stats').innerHTML = `
+                SPEED: ${kmh} km/h<br>
+                ALT: ${altM} m
+            `;
+
+            if (!userMarker) {
+                userMarker = L.marker(latlng, {
+                    icon: L.divIcon({ className: 'user-dot', iconSize: [15, 15] })
+                }).addTo(map);
+                map.setView(latlng, 18);
+            } else {
+                userMarker.setLatLng(latlng);
+            }
+
+            pathLine.addLatLng(latlng);
+
+            if (isFollowing) {
+                map.panTo(latlng);
+            }
+        }
+
+        function toggleTracking() {
+            isFollowing = !isFollowing;
+            document.getElementById('followBtn').classList.toggle('active');
+        }
+
+        function clearPath() {
+            pathLine.setLatLngs([]);
+        }
+
+        // 4. AUTO-SEARCH SUGGESTIONS
+        async function getSuggestions(val) {
+            const suggestBox = document.getElementById('suggestions');
+            if (val.length < 3) { suggestBox.innerHTML = ''; return; }
+
+            const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${val}&limit=5`);
+            const data = await res.json();
+
+            suggestBox.innerHTML = data.map(item => `
+                <div class="suggestion-item" onclick="goToLoc(${item.lat}, ${item.lon}, '${item.display_name}')">
+                    ${item.display_name}
+                </div>
+            `).join('');
+        }
+
+        function goToLoc(lat, lon, name) {
+            const target = [lat, lon];
+            map.flyTo(target, 18);
+            L.marker(target).addTo(map).bindPopup(name).openPopup();
+            document.getElementById('suggestions').innerHTML = '';
+            document.getElementById('search').value = name;
+        }
+
+        // START WATCHING GPS
+        if (navigator.geolocation) {
+            navigator.geolocation.watchPosition(updateLocation, (err) => console.log(err), {
+                enableHighAccuracy: true,
+                maximumAge: 0
+            });
+        }
+    </script>
+</body>
+</html>
